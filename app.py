@@ -1,12 +1,11 @@
-"""UPBC English Tutor — Agente de IA Generativa con RAG para la UPBC."""
+"""UPBC English Tutor — Agente de IA Generativa con RAG, Voz y Documentos de Clase."""
 
 from __future__ import annotations
 
-import os
+import hashlib
 from typing import Any, Iterator
 
 import streamlit as st
-from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
@@ -15,16 +14,22 @@ from prompts import (
     SYSTEM_PROMPT,
     build_rag_augmented_prompt,
 )
-from rag_engine import TOP_K_DEFAULT, load_rag_engine
+from rag_engine import RAGEngine, TOP_K_DEFAULT, load_rag_engine
+from voice_engine import (
+    extract_english_phrases_for_tts,
+    synthesize_english_speech,
+    transcribe_audio_bytes,
+)
 
 # ============================================================================
 # Parámetros del modelo y configuración explícita anti-alucinación
 # ============================================================================
-MODEL_NAME = "gemini-3.6-flash"
+MODEL_NAME = "gemini-3.5-flash-lite"
 FALLBACK_MODELS = [
+    "gemini-3.1-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-3.6-flash",
     "gemini-3.5-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-3.8-flash",
 ]
 TEMPERATURE = 0.2
 TOP_P = 0.85
@@ -33,11 +38,13 @@ MAX_OUTPUT_TOKENS = 800
 WELCOME_MESSAGE = (
     "¡Hola! Soy **UPBC English Tutor**, tu asistente académico de inglés para la "
     "**Universidad Politécnica de Baja California (UPBC)**.\n\n"
-    "Puedo ayudarte de tres maneras:\n"
+    "Puedo ayudarte de cinco maneras:\n"
     "1. **Corregir tus frases o párrafos breves en inglés** con retroalimentación paso a paso y un mini reto.\n"
-    "2. **Orientarte en tus tareas de redacción** con ideas clave y conectores (respetando la integridad académica UPBC).\n"
-    "3. **Resolver dudas básicas sobre el programa de inglés de la UPBC** consultando mi base de conocimientos oficial.\n\n"
-    "*Selecciona tu nivel en la barra lateral, elige un prompt sugerido o escribe tu mensaje abajo para comenzar.*"
+    "2. **Practicar Speaking & Listening:** Háblame con el **micrófono 🎙️ de la barra de chat** y escucha bajo demanda la pronunciación en inglés con **`🔊 Escuchar frases en inglés`**.\n"
+    "3. **Estudiar con el material de tu clase:** Sube tu **temario o apuntes (`.pdf`, `.txt`, `.md`)** en la barra lateral izquierda para practicar sobre lo que viste hoy.\n"
+    "4. **Orientarte en tus tareas de redacción** con ideas clave y conectores (respetando la integridad académica UPBC).\n"
+    "5. **Resolver dudas sobre el programa de inglés de la UPBC** consultando la base institucional.\n\n"
+    "*Configura tu API Key en el panel izquierdo, sube tus apuntes si lo deseas y escribe o graba tu mensaje para comenzar.*"
 )
 
 
@@ -92,6 +99,9 @@ CUSTOM_CSS = """
         margin-bottom: 0.6rem;
         font-size: 0.83rem;
     }
+    .rag-card-user {
+        border-left: 4px solid #C59B27;
+    }
     .rag-card-header {
         font-weight: 600;
         color: #3B1E54;
@@ -107,49 +117,57 @@ CUSTOM_CSS = """
 
 
 # ============================================================================
-# Gestión de credenciales y cliente Gemini
+# Gestión de API Key por usuario (BYOK) y cliente Gemini
 # ============================================================================
-def get_gemini_api_key() -> str | None:
-    """Obtiene GEMINI_API_KEY desde st.secrets (Streamlit Cloud) con fallback a .env local."""
-    placeholder_values = {"", "tu_api_key_de_gemini_aqui", "your_actual_gemini_api_key_here"}
+def get_active_api_key() -> str | None:
+    """Devuelve únicamente la API Key guardada por el estudiante en su sesión actual."""
+    key = st.session_state.get("user_api_key", "").strip()
+    return key or None
 
-    # 1. Prioridad: st.secrets (Streamlit Community Cloud o .streamlit/secrets.toml)
+
+def mask_api_key(api_key: str) -> str:
+    """Oculta la clave mostrando solo el prefijo y los últimos 4 caracteres."""
+    if len(api_key) <= 8:
+        return "••••••••"
+    return f"{api_key[:4]}••••••••{api_key[-4:]}"
+
+
+def validate_gemini_api_key(candidate_key: str) -> tuple[bool, str]:
+    """Valida sin consumir cuota de generación que la API Key de Gemini sea auténtica."""
+    cleaned = candidate_key.strip().strip('"').strip("'")
+    if len(cleaned) < 20:
+        return False, "La clave ingresada parece incompleta. Verifica haberla copiado entera."
+
     try:
-        secret_key = st.secrets.get("GEMINI_API_KEY")
-        if secret_key and str(secret_key).strip() not in placeholder_values:
-            return str(secret_key).strip()
-    except Exception:
-        pass
-
-    # 2. Fallback: archivo .env local mediante python-dotenv
-    load_dotenv(override=False)
-    env_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if env_key and env_key not in placeholder_values:
-        return env_key
-
-    # 3. Fallback opcional de sesión si el usuario la introduce manualmente en la interfaz
-    session_key = st.session_state.get("manual_api_key", "").strip()
-    if session_key and session_key not in placeholder_values:
-        return session_key
-
-    return None
+        test_client = genai.Client(api_key=cleaned)
+        test_client.models.get(model="models/gemini-embedding-001")
+        return True, cleaned
+    except Exception as exc:
+        lower = str(exc).lower()
+        if any(code in lower for code in ("api_key_invalid", "400", "401", "403", "invalid api key", "permission")):
+            return False, "La API Key no es válida o no tiene permisos en Google AI Studio."
+        # Ante hipos de red ajenos a credenciales, permite guardarla y validarla al consultar
+        return True, cleaned
 
 
 @st.cache_resource(show_spinner=False)
 def get_genai_client(api_key: str) -> genai.Client:
-    """Inicializa y reutiliza el cliente oficial de Google GenAI con reintentos ágiles."""
+    """Inicializa y reutiliza el cliente oficial de Google GenAI con timeout acotado."""
     http_options = types.HttpOptions(
+        timeout=15000,
         retry_options=types.HttpRetryOptions(
-            attempts=2,
-            initial_delay=0.8,
-            max_delay=2.0,
-        )
+            attempts=1,
+            initial_delay=0.5,
+            max_delay=1.5,
+        ),
     )
     return genai.Client(api_key=api_key, http_options=http_options)
 
 
 def init_session_state() -> None:
-    """Inicializa la memoria conversacional y metadatos en st.session_state."""
+    """Inicializa la memoria conversacional y metadatos aislados por sesión de usuario."""
+    if "user_api_key" not in st.session_state:
+        st.session_state.user_api_key = ""
     if "messages" not in st.session_state:
         st.session_state.messages = [
             {
@@ -162,15 +180,53 @@ def init_session_state() -> None:
         st.session_state.last_rag_sources = []
     if "english_level" not in st.session_state:
         st.session_state.english_level = "Básico (A1-A2)"
+    if "uploaded_docs_cache" not in st.session_state:
+        st.session_state.uploaded_docs_cache = {}
+
+
+def sync_uploaded_documents(
+    uploaded_files: list[Any] | None,
+    rag_engine: RAGEngine | None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Indexa archivos nuevos (.pdf/.txt/.md) una sola vez por sesión y devuelve los activos."""
+    if not uploaded_files or rag_engine is None:
+        return [], []
+
+    cache: dict[str, dict[str, Any]] = st.session_state.uploaded_docs_cache
+    active_entries: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    active_hashes: set[str] = set()
+
+    for up_file in uploaded_files:
+        raw_bytes = up_file.getvalue()
+        file_hash = hashlib.sha256(up_file.name.encode("utf-8") + b"::" + raw_bytes).hexdigest()
+        active_hashes.add(file_hash)
+
+        if file_hash not in cache:
+            with st.spinner(f"📑 Indexando '{up_file.name}' en tu base de conocimientos..."):
+                cache[file_hash] = rag_engine.build_uploaded_doc_entry(up_file.name, raw_bytes)
+
+        entry = cache[file_hash]
+        if entry.get("warning"):
+            warnings.append(entry["warning"])
+        elif entry.get("chunks"):
+            active_entries.append(entry)
+
+    # Limpia de memoria los archivos que el estudiante haya quitado del cargador
+    stale_hashes = [h for h in cache if h not in active_hashes]
+    for stale_h in stale_hashes:
+        cache.pop(stale_h, None)
+
+    return active_entries, warnings
 
 
 def render_rag_sources(container: Any, sources: list[dict[str, Any]]) -> None:
-    """Muestra los fragmentos recuperados por FAISS para transparencia y explicabilidad."""
+    """Muestra los fragmentos recuperados por FAISS distinguiendo archivos propios y base UPBC."""
     with container.container():
         if not sources:
             st.caption(
                 "Aún no se han consultado fragmentos en esta sesión. Envía una consulta "
-                "para inspeccionar los top-3 chunks recuperados desde `knowledge_base/`."
+                "para inspeccionar los fragmentos recuperados por FAISS."
             )
             return
 
@@ -178,27 +234,29 @@ def render_rag_sources(container: Any, sources: list[dict[str, Any]]) -> None:
             snippet = src["content"]
             if len(snippet) > 280:
                 snippet = snippet[:280].rstrip() + "..."
-            st.markdown(
-                f"""
-                <div class="rag-card">
-                    <div class="rag-card-header">#{rank} · {src['source']}</div>
-                    <div class="rag-card-meta">Chunk #{src['chunk_id']} · Similitud coseno: {src['score']:.3f}</div>
-                    <div>{snippet}</div>
-                </div>
-                """,
-                unsafe_allow_html=True,
+            is_user_doc = src.get("origin") == "user"
+            origin_tag = "📎 Tu archivo" if is_user_doc else "🏛️ Base UPBC"
+            extra_cls = " rag-card-user" if is_user_doc else ""
+            card_html = (
+                f'<div class="rag-card{extra_cls}">'
+                f'<div class="rag-card-header">#{rank} · {origin_tag}: {src["source"]}</div>'
+                f'<div class="rag-card-meta">Chunk #{src["chunk_id"]} · Similitud coseno: {src["score"]:.3f}</div>'
+                f"<div>{snippet}</div>"
+                f"</div>"
             )
+            st.markdown(card_html, unsafe_allow_html=True)
 
 
 def build_conversation_contents(
     history: list[dict[str, Any]],
     augmented_user_prompt: str,
+    user_audio_bytes: bytes | None = None,
+    user_audio_mime: str = "audio/wav",
     max_history_messages: int = 10,
 ) -> list[types.Content]:
     """Construye el historial multi-turno compatible con la API de Gemini."""
     contents: list[types.Content] = []
 
-    # Excluye el saludo estático inicial y conserva los últimos turnos reales
     prior_messages = history[:-1]
     first_user_idx = next(
         (i for i, msg in enumerate(prior_messages) if msg["role"] == "user"),
@@ -216,13 +274,62 @@ def build_conversation_contents(
                 )
             )
 
+    current_parts: list[types.Part] = []
+    if user_audio_bytes:
+        clean_mime = (user_audio_mime or "audio/wav").split(";")[0].strip()
+        current_parts.append(types.Part.from_bytes(data=user_audio_bytes, mime_type=clean_mime))
+    current_parts.append(types.Part.from_text(text=augmented_user_prompt))
+
     contents.append(
         types.Content(
             role="user",
-            parts=[types.Part.from_text(text=augmented_user_prompt)],
+            parts=current_parts,
         )
     )
     return contents
+
+
+def render_assistant_english_audio(
+    message: dict[str, Any],
+    msg_idx: int,
+    slow_tts: bool,
+) -> None:
+    """Renderiza el botón bajo demanda y el reproductor únicamente para frases en inglés."""
+    if msg_idx == 0:
+        return
+
+    if "english_phrases" not in message:
+        message["english_phrases"] = extract_english_phrases_for_tts(message["content"])
+
+    english_phrases: list[str] = message["english_phrases"]
+    if not english_phrases:
+        return
+
+    has_matching_audio = bool(message.get("tts_audio")) and message.get("tts_slow") == slow_tts
+
+    if not has_matching_audio:
+        btn_label = (
+            "🔊 Escuchar frases en inglés"
+            if not message.get("tts_audio")
+            else "🔊 Actualizar audio a velocidad seleccionada"
+        )
+        if st.button(btn_label, key=f"tts_btn_{msg_idx}"):
+            with st.spinner("Generando pronunciación en inglés..."):
+                try:
+                    audio_bytes = synthesize_english_speech(english_phrases, slow=slow_tts)
+                    if audio_bytes:
+                        message["tts_audio"] = audio_bytes
+                        message["tts_slow"] = slow_tts
+                        st.session_state.autoplay_msg_idx = msg_idx
+                        st.rerun()
+                except Exception as exc:
+                    st.warning(f"No fue posible sintetizar el audio en este momento: {exc}")
+    else:
+        should_autoplay = st.session_state.pop("autoplay_msg_idx", None) == msg_idx
+        st.audio(message["tts_audio"], format="audio/mp3", autoplay=should_autoplay)
+        phrases_preview = " · ".join(f'"{p}"' for p in english_phrases)
+        speed_tag = "velocidad lenta" if slow_tts else "velocidad natural"
+        st.caption(f"🎯 **Listening ({speed_tag}):** {phrases_preview}")
 
 
 def _build_generation_config(model_name: str) -> types.GenerateContentConfig:
@@ -233,7 +340,6 @@ def _build_generation_config(model_name: str) -> types.GenerateContentConfig:
         "top_p": TOP_P,
         "max_output_tokens": MAX_OUTPUT_TOKENS,
     }
-    # Los modelos Flash estándar soportan thinking_budget=0; las variantes lite no requieren este campo
     if "lite" not in model_name.lower():
         kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
     return types.GenerateContentConfig(**kwargs)
@@ -244,6 +350,10 @@ def _is_retriable_model_error(exc: Exception) -> bool:
     msg = str(exc).lower()
     retriable_markers = (
         "503",
+        "504",
+        "deadline",
+        "timeout",
+        "timed out",
         "unavailable",
         "high demand",
         "overloaded",
@@ -301,13 +411,13 @@ def format_api_error(exc: Exception) -> str:
         )
     if "429" in lower or "resource_exhausted" in lower or "quota" in lower:
         return (
-            "⚠️ **Límite temporal de cuota alcanzado (API gratuita de Gemini).** "
+            "⚠️ **Límite temporal de cuota alcanzado en tu API Key gratuita de Gemini.** "
             "Espera unos segundos e intenta enviar tu mensaje nuevamente."
         )
     if "api_key_invalid" in lower or "403" in lower or "401" in lower or "invalid api key" in lower:
         return (
-            "🔑 **La clave `GEMINI_API_KEY` no es válida o no tiene permisos.** "
-            "Verifica tu clave en `.env` o en `st.secrets`."
+            "🔑 **Tu `GEMINI_API_KEY` no es válida o no tiene permisos.** "
+            "Cámbiala desde el panel izquierdo."
         )
     return f"⚠️ **Ocurrió un error al comunicarse con Gemini:** `{raw}`"
 
@@ -325,18 +435,123 @@ def main() -> None:
     st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
     init_session_state()
-    api_key = get_gemini_api_key()
+    api_key = get_active_api_key()
 
-    # ---------------- Barra lateral (Sidebar) ----------------
+    client: genai.Client | None = None
+    rag_engine: RAGEngine | None = None
+    startup_error: str | None = None
+
+    if api_key:
+        try:
+            client = get_genai_client(api_key)
+            rag_engine = load_rag_engine(api_key)
+        except Exception as exc:
+            startup_error = format_api_error(exc)
+
+    active_uploaded_entries: list[dict[str, Any]] = []
+
+    # ---------------- Barra lateral izquierda (Sidebar) ----------------
     with st.sidebar:
         st.markdown("### 🏛️ Panel Académico UPBC")
         st.caption("Coordinación de Idiomas · Tutor IA Generativa")
 
+        # 1. Configuración personal de API Key (BYOK por alumno)
+        st.markdown("#### 🔑 1. Tu API Key de Gemini")
+        if not api_key:
+            with st.form("sidebar_api_key_form", clear_on_submit=False):
+                raw_key_input = st.text_input(
+                    "Ingresa tu GEMINI_API_KEY:",
+                    type="password",
+                    placeholder="AIzaSy...",
+                    help="Tu clave se guarda únicamente en la memoria temporal de tu navegador.",
+                )
+                save_key_btn = st.form_submit_button(
+                    "💾 Guardar API Key",
+                    use_container_width=True,
+                    type="primary",
+                )
+            st.caption(
+                "¿No tienes una? Obtenla gratis en "
+                "[Google AI Studio](https://aistudio.google.com/apikey)."
+            )
+            if save_key_btn:
+                if not raw_key_input.strip():
+                    st.error("Por favor escribe tu API Key antes de guardar.")
+                else:
+                    with st.spinner("Verificando API Key..."):
+                        is_valid, result_or_msg = validate_gemini_api_key(raw_key_input)
+                    if is_valid:
+                        st.session_state.user_api_key = result_or_msg
+                        st.rerun()
+                    else:
+                        st.error(f"❌ {result_or_msg}")
+        else:
+            st.success(f"✅ API Key activa (`{mask_api_key(api_key)}`)")
+            if st.button("🔄 Cambiar / Cerrar API Key", use_container_width=True):
+                st.session_state.user_api_key = ""
+                st.session_state.uploaded_docs_cache = {}
+                st.session_state.last_rag_sources = []
+                st.rerun()
+
+        st.divider()
+
+        # 2. Carga de documentos de clase (.pdf, .txt, .md) para ampliar el RAG
+        st.markdown("#### 📂 2. Material de tu Clase (RAG)")
+        uploaded_files = st.file_uploader(
+            "Sube tu temario o apuntes (.pdf, .txt, .md):",
+            type=["pdf", "txt", "md"],
+            accept_multiple_files=True,
+            disabled=not bool(api_key),
+            help=(
+                "Los archivos subidos se indexan en FAISS durante tu sesión para que el "
+                "agente responda tomando en cuenta lo visto en tu clase."
+            ),
+        )
+
+        if api_key and rag_engine is not None and uploaded_files:
+            try:
+                active_uploaded_entries, upload_warnings = sync_uploaded_documents(
+                    uploaded_files=uploaded_files,
+                    rag_engine=rag_engine,
+                )
+                for warn_msg in upload_warnings:
+                    st.warning(warn_msg)
+                if active_uploaded_entries:
+                    total_user_chunks = sum(len(e["chunks"]) for e in active_uploaded_entries)
+                    st.caption(
+                        f"✅ **{len(active_uploaded_entries)} archivo(s) activos** "
+                        f"({total_user_chunks} fragmentos indexados en sesión)."
+                    )
+            except Exception as exc:
+                st.error(format_api_error(exc))
+        elif not api_key:
+            st.caption("Guarda primero tu API Key arriba para habilitar la carga de archivos.")
+
+        st.divider()
+
+        # 3. Nivel MCER y opciones de voz
+        st.markdown("#### 🎯 3. Nivel y Voz")
         selected_level = st.radio(
             "Nivel de inglés actual:",
             options=["Básico (A1-A2)", "Intermedio (B1-B2)"],
             key="english_level",
             help="Ajusta el vocabulario, los ejemplos y la dificultad de los mini retos.",
+        )
+
+        auto_tts = st.toggle(
+            "🔊 Auto-reproducir frases en inglés",
+            value=False,
+            key="auto_tts_enabled",
+            help=(
+                "Desactivado por defecto: tú decides cuándo escuchar haciendo clic en "
+                "'🔊 Escuchar frases en inglés' debajo de cada respuesta."
+            ),
+        )
+        slow_tts = st.toggle(
+            "🐢 Pronunciación lenta (Listening)",
+            value=False,
+            key="slow_tts_enabled",
+            help="Reduce la velocidad al pronunciar las frases en inglés para facilitar su comprensión.",
         )
 
         st.divider()
@@ -348,6 +563,7 @@ def main() -> None:
                 item["label"],
                 key=f"suggested_btn_{idx}",
                 use_container_width=True,
+                disabled=not bool(api_key),
             ):
                 st.session_state.pending_prompt = item["prompt"]
 
@@ -371,62 +587,151 @@ def main() -> None:
         st.caption(
             f"**Modelo:** `{MODEL_NAME}`  \n"
             f"**Parámetros:** `temp={TEMPERATURE}` · `top_p={TOP_P}` · `max_tokens={MAX_OUTPUT_TOKENS}`  \n"
-            "**Vector Store:** `FAISS` (`top-3` chunks)"
+            "**Vector Store:** `FAISS` (Base UPBC + Archivos de clase)"
         )
 
-    # ---------------- Encabezado institucional ----------------
-    st.markdown(
-        f"""
-        <div class="upbc-header">
-            <h1>🎓 UPBC English Tutor</h1>
-            <p>Universidad Politécnica de Baja California · Asistente Formativo de Gramática y Programa de Idiomas</p>
-            <div class="upbc-badges">
-                <span class="upbc-badge upbc-badge-gold">Nivel activo: {selected_level}</span>
-                <span class="upbc-badge">Modelo: {MODEL_NAME}</span>
-                <span class="upbc-badge">RAG: FAISS + Gemini Embeddings</span>
-                <span class="upbc-badge">Guardrail de Integridad Académica</span>
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
+    # ---------------- Encabezado institucional (sin sangría Markdown para evitar bloques <pre>) ----------------
+    badges_list = [
+        f'<span class="upbc-badge upbc-badge-gold">Nivel activo: {selected_level}</span>',
+    ]
+    if active_uploaded_entries:
+        badges_list.append(
+            f'<span class="upbc-badge upbc-badge-gold">📎 {len(active_uploaded_entries)} archivo(s) de clase</span>'
+        )
+    badges_list.extend(
+        [
+            '<span class="upbc-badge">🎙️ Speaking &amp; Listening</span>',
+            f'<span class="upbc-badge">Modelo: {MODEL_NAME}</span>',
+            '<span class="upbc-badge">RAG: FAISS + PDF/TXT/MD</span>',
+        ]
     )
+    header_html = (
+        '<div class="upbc-header">'
+        "<h1>🎓 UPBC English Tutor</h1>"
+        "<p>Universidad Politécnica de Baja California · Asistente Formativo de Gramática y Programa de Idiomas</p>"
+        f'<div class="upbc-badges">{"".join(badges_list)}</div>'
+        "</div>"
+    )
+    st.markdown(header_html, unsafe_allow_html=True)
 
-    # Validación amigable si aún no hay GEMINI_API_KEY configurada
+    # Bloqueo cordial hasta que cada alumno ingrese su propia API Key en la barra lateral
     if not api_key:
-        st.warning(
-            "🔑 **No se detectó `GEMINI_API_KEY`.** Configúrala en `.env` (ejecución local) o en "
-            "`st.secrets` (Streamlit Community Cloud). También puedes ingresarla temporalmente abajo para probar la app."
+        st.info(
+            "👈 **Para comenzar:** Ingresa tu propia **`GEMINI_API_KEY`** en la sección "
+            "**1. Tu API Key de Gemini** de la barra lateral izquierda y haz clic en **💾 Guardar API Key**. "
+            "Una vez guardada, se activarán el chat, el micrófono y la carga de apuntes o temarios."
         )
-        manual_input = st.text_input(
-            "Ingresa tu GEMINI_API_KEY temporal para esta sesión:",
-            type="password",
-            placeholder="AIzaSy...",
+        for message in st.session_state.messages:
+            avatar = "🎓" if message["role"] == "assistant" else "🧑‍💻"
+            with st.chat_message(message["role"], avatar=avatar):
+                st.markdown(message["content"])
+        st.chat_input(
+            "Guarda primero tu API Key en la barra lateral izquierda para chatear o usar el micrófono...",
+            disabled=True,
+            accept_audio=True,
         )
-        if manual_input.strip():
-            st.session_state.manual_api_key = manual_input.strip()
-            st.rerun()
         st.stop()
 
-    # Inicialización cacheada del cliente y del índice FAISS (@st.cache_resource)
-    try:
-        client = get_genai_client(api_key)
-        rag_engine = load_rag_engine(api_key)
-    except Exception as exc:
-        st.error(format_api_error(exc))
+    if startup_error or client is None or rag_engine is None:
+        st.error(startup_error or "No fue posible inicializar el cliente de Gemini.")
         st.stop()
 
-    # ---------------- Renderizado del historial de chat ----------------
-    for message in st.session_state.messages:
-        avatar = "🎓" if message["role"] == "assistant" else "🧑‍💻"
-        with st.chat_message(message["role"], avatar=avatar):
-            st.markdown(message["content"])
+    # ---------------- Contenedor de mensajes (siempre arriba del grabador e input) ----------------
+    chat_container = st.container()
+    with chat_container:
+        for msg_idx, message in enumerate(st.session_state.messages):
+            avatar = "🎓" if message["role"] == "assistant" else "🧑‍💻"
+            with st.chat_message(message["role"], avatar=avatar):
+                if message.get("is_voice"):
+                    st.caption("🎙️ Mensaje enviado por voz (Speaking)")
+                st.markdown(message["content"])
+                if message["role"] == "user" and message.get("user_audio"):
+                    st.audio(message["user_audio"], format=message.get("user_audio_mime", "audio/wav"))
+                if message["role"] == "assistant":
+                    render_assistant_english_audio(message, msg_idx=msg_idx, slow_tts=slow_tts)
 
-    # ---------------- Entrada del estudiante (chat o botón sugerido) ----------------
-    chat_input_text = st.chat_input(
-        "Escribe tu frase en inglés para corregir o tu duda sobre el programa de inglés UPBC..."
+    # ---------------- Entrada del estudiante (voz directa, chat o botón sugerido) ----------------
+    quick_voice_recording = st.audio_input(
+        "🎙️ Practicar Speaking (graba tu voz y al presionar Detener se enviará automáticamente):",
+        key="quick_voice_recorder",
+    )
+    chat_submission = st.chat_input(
+        "Escribe aquí tu frase en inglés o tu duda sobre tus apuntes / programa UPBC...",
+        accept_audio=True,
+        audio_sample_rate=16000,
     )
     pending_prompt = st.session_state.pop("pending_prompt", None)
-    user_prompt = chat_input_text or pending_prompt
+
+    user_prompt: str | None = None
+    is_voice_message = False
+    user_audio_bytes: bytes | None = None
+    user_audio_mime = "audio/wav"
+
+    # 1. Prioridad: Prompts sugeridos desde la barra lateral
+    if pending_prompt:
+        user_prompt = pending_prompt
+
+    # 2. Entrada de texto o audio desde la barra de chat inferior
+    elif chat_submission is not None:
+        if isinstance(chat_submission, str):
+            user_prompt = chat_submission.strip() or None
+        else:
+            typed_text = (chat_submission.text or "").strip()
+            audio_file = chat_submission.audio
+            if audio_file is not None:
+                user_audio_bytes = audio_file.getvalue()
+                user_audio_mime = audio_file.type or "audio/wav"
+                with st.spinner("🎙️ Transcribiendo tu mensaje de voz..."):
+                    try:
+                        transcript = transcribe_audio_bytes(
+                            client=client,
+                            audio_bytes=user_audio_bytes,
+                            mime_type=user_audio_mime,
+                        )
+                    except Exception as exc:
+                        st.error(format_api_error(exc))
+                        transcript = ""
+
+                if not transcript and not typed_text:
+                    st.warning(
+                        "🎙️ No se detectó voz clara en la grabación. Intenta hablar un poco más cerca del micrófono."
+                    )
+                else:
+                    is_voice_message = True
+                    user_prompt = (
+                        f"{typed_text}\n{transcript}".strip()
+                        if typed_text and transcript
+                        else (transcript or typed_text)
+                    )
+            elif typed_text:
+                user_prompt = typed_text
+
+    # 3. Grabador rápido de 1 clic (se envía en cuanto el usuario detiene la grabación)
+    elif quick_voice_recording is not None:
+        raw_voice = quick_voice_recording.getvalue()
+        voice_hash = hashlib.sha256(raw_voice).hexdigest()
+        if raw_voice and voice_hash != st.session_state.get("last_processed_voice_hash"):
+            st.session_state.last_processed_voice_hash = voice_hash
+            user_audio_bytes = raw_voice
+            user_audio_mime = quick_voice_recording.type or "audio/wav"
+            with st.spinner("🎙️ Transcribiendo tu mensaje de voz..."):
+                try:
+                    transcript = transcribe_audio_bytes(
+                        client=client,
+                        audio_bytes=user_audio_bytes,
+                        mime_type=user_audio_mime,
+                    )
+                except Exception as exc:
+                    st.error(format_api_error(exc))
+                    transcript = ""
+
+            if not transcript:
+                st.warning(
+                    "🎙️ No se detectó voz clara en la grabación. Intenta hablar un poco más cerca del micrófono."
+                )
+            else:
+                is_voice_message = True
+                user_prompt = transcript
 
     if user_prompt:
         st.session_state.messages.append(
@@ -434,41 +739,73 @@ def main() -> None:
                 "role": "user",
                 "content": user_prompt,
                 "sources": [],
+                "is_voice": is_voice_message,
+                "user_audio": user_audio_bytes,
+                "user_audio_mime": user_audio_mime,
             }
         )
-        with st.chat_message("user", avatar="🧑‍💻"):
-            st.markdown(user_prompt)
+        with chat_container:
+            with st.chat_message("user", avatar="🧑‍💻"):
+                if is_voice_message:
+                    st.caption("🎙️ Mensaje enviado por voz (Speaking)")
+                st.markdown(user_prompt)
+                if user_audio_bytes:
+                    st.audio(user_audio_bytes, format=user_audio_mime)
 
-        with st.chat_message("assistant", avatar="🎓"):
-            try:
-                retrieved_chunks = rag_engine.retrieve(user_prompt, top_k=TOP_K_DEFAULT)
-                st.session_state.last_rag_sources = retrieved_chunks
-                render_rag_sources(rag_sidebar_placeholder, retrieved_chunks)
+            with st.chat_message("assistant", avatar="🎓"):
+                try:
+                    retrieved_chunks = rag_engine.retrieve(
+                        user_prompt,
+                        top_k=TOP_K_DEFAULT,
+                        extra_doc_entries=active_uploaded_entries,
+                    )
+                    st.session_state.last_rag_sources = retrieved_chunks
+                    render_rag_sources(rag_sidebar_placeholder, retrieved_chunks)
 
-                augmented_prompt = build_rag_augmented_prompt(
-                    user_message=user_prompt,
-                    retrieved_chunks=retrieved_chunks,
-                    english_level=selected_level,
-                )
-                contents = build_conversation_contents(
-                    history=st.session_state.messages,
-                    augmented_user_prompt=augmented_prompt,
-                )
+                    uploaded_names = [entry["name"] for entry in active_uploaded_entries]
+                    augmented_prompt = build_rag_augmented_prompt(
+                        user_message=user_prompt,
+                        retrieved_chunks=retrieved_chunks,
+                        english_level=selected_level,
+                        from_voice=is_voice_message,
+                        uploaded_file_names=uploaded_names,
+                    )
+                    # Ya transcrito el audio con precisión, enviamos solo texto enriquecido para respuesta ~1s
+                    contents = build_conversation_contents(
+                        history=st.session_state.messages,
+                        augmented_user_prompt=augmented_prompt,
+                    )
 
-                assistant_reply = st.write_stream(
-                    stream_gemini_response(client=client, contents=contents)
-                )
+                    assistant_reply = st.write_stream(
+                        stream_gemini_response(client=client, contents=contents)
+                    )
 
-                st.session_state.messages.append(
-                    {
+                    english_phrases = extract_english_phrases_for_tts(assistant_reply)
+                    new_assistant_msg: dict[str, Any] = {
                         "role": "assistant",
                         "content": assistant_reply,
                         "sources": retrieved_chunks,
+                        "english_phrases": english_phrases,
                     }
-                )
-            except Exception as exc:
-                error_msg = format_api_error(exc)
-                st.error(error_msg)
+                    st.session_state.messages.append(new_assistant_msg)
+                    new_msg_idx = len(st.session_state.messages) - 1
+
+                    if auto_tts and english_phrases:
+                        with st.spinner("Generando pronunciación en inglés..."):
+                            audio_bytes = synthesize_english_speech(english_phrases, slow=slow_tts)
+                            if audio_bytes:
+                                new_assistant_msg["tts_audio"] = audio_bytes
+                                new_assistant_msg["tts_slow"] = slow_tts
+                                st.session_state.autoplay_msg_idx = new_msg_idx
+
+                    render_assistant_english_audio(
+                        new_assistant_msg,
+                        msg_idx=new_msg_idx,
+                        slow_tts=slow_tts,
+                    )
+                except Exception as exc:
+                    error_msg = format_api_error(exc)
+                    st.error(error_msg)
 
 
 if __name__ == "__main__":

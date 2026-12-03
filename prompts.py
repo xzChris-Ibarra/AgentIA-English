@@ -75,25 +75,51 @@ def build_rag_augmented_prompt(
     user_message: str,
     retrieved_chunks: list[dict[str, Any]],
     english_level: str,
+    from_voice: bool = False,
+    uploaded_file_names: list[str] | None = None,
 ) -> str:
     """Construye el mensaje enriquecido con el nivel del alumno y el contexto RAG recuperado."""
     if retrieved_chunks:
         formatted_chunks = []
         for idx, chunk in enumerate(retrieved_chunks, start=1):
             source = chunk.get("source", "desconocido")
+            origin_label = (
+                "Material de clase subido por el estudiante"
+                if chunk.get("origin") == "user"
+                else "Base institucional UPBC"
+            )
             score = chunk.get("score", 0.0)
             content = chunk.get("content", "").strip()
             formatted_chunks.append(
-                f"[Fragmento {idx} | Fuente: {source} | Similitud: {score:.3f}]\n{content}"
+                f"[Fragmento {idx} | Origen: {origin_label} | Fuente: {source} | Similitud: {score:.3f}]\n{content}"
             )
         context_block = "\n\n---\n\n".join(formatted_chunks)
     else:
         context_block = "No se recuperaron fragmentos relevantes en la base de conocimientos."
 
+    modality_note = (
+        "- Canal de entrada: Mensaje hablado por micrófono (práctica de Speaking). "
+        "Si el estudiante habló en inglés, aplica normalmente los 4 bloques del Modo 1 y, dentro del bloque 2, "
+        "puedes añadir una nota muy breve sobre claridad o pronunciación solo si el audio adjunto lo amerita.\n"
+        if from_voice
+        else ""
+    )
+
+    uploaded_note = (
+        f"- Documentos de clase subidos por el estudiante en esta sesión: {', '.join(uploaded_file_names)}. "
+        "Utiliza los fragmentos marcados como 'Material de clase subido por el estudiante' como referencia directa "
+        "cuando el alumno consulte sobre su temario, apuntes o temas vistos en clase, manteniendo siempre las "
+        "reglas pedagógicas del Modo 1 y Modo 2.\n"
+        if uploaded_file_names
+        else ""
+    )
+
     return (
         f"[PERFIL PEDAGÓGICO DEL ESTUDIANTE]\n"
         f"- Nivel de inglés seleccionado: {english_level}.\n"
-        f"- Adapta la complejidad de tus ejemplos en inglés, conectores sugeridos y mini retos a este nivel.\n\n"
+        f"- Adapta la complejidad de tus ejemplos en inglés, conectores sugeridos y mini retos a este nivel.\n"
+        f"{modality_note}"
+        f"{uploaded_note}\n"
         f"[CONTEXTO RECUPERADO DE LA BASE DE CONOCIMIENTOS (RAG)]\n"
         f"Nota: Cualquier campo marcado como '[VERIFICAR DATO]' en los documentos indica que el dato exacto "
         f"aún no está confirmado oficialmente; en ese caso aplica estrictamente la Regla 2 de Anti-Alucinación.\n\n"
