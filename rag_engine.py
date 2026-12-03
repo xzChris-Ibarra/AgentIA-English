@@ -1,14 +1,22 @@
-"""Motor RAG ligero basado en FAISS y embeddings oficiales de Google Gemini."""
+"""Motor RAG ligero basado en FAISS y embeddings oficiales de Google Gemini.
+
+Soporta:
+1. Base de conocimientos institucional fija en `knowledge_base/` (.md, .txt, .pdf).
+2. Documentos dinámicos subidos por el estudiante en su sesión (.pdf, .txt, .md),
+   aislados en memoria por usuario para despliegues multi-alumno en Streamlit Cloud.
+"""
 
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 from pathlib import Path
 from typing import Any
 
 import faiss
 import numpy as np
+from pypdf import PdfReader
 import streamlit as st
 from google import genai
 from google.genai import types
@@ -23,10 +31,42 @@ FALLBACK_EMBEDDING_MODEL = "text-embedding-004"
 CHUNK_SIZE = 700
 CHUNK_OVERLAP = 120
 TOP_K_DEFAULT = 3
+SUPPORTED_EXTENSIONS = {".md", ".txt", ".pdf"}
+
+
+def decode_text_bytes(raw_bytes: bytes) -> str:
+    """Decodifica texto plano o Markdown tolerando UTF-8 con BOM y codificaciones Windows."""
+    for encoding in ("utf-8-sig", "utf-8", "latin-1"):
+        try:
+            return raw_bytes.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw_bytes.decode("utf-8", errors="ignore")
+
+
+def extract_text_from_bytes(filename: str, raw_bytes: bytes) -> str:
+    """Extrae texto limpio desde bytes de archivos .pdf, .txt o .md."""
+    if not raw_bytes:
+        return ""
+
+    suffix = Path(filename).suffix.lower()
+    if suffix == ".pdf":
+        reader = PdfReader(io.BytesIO(raw_bytes))
+        pages_text: list[str] = []
+        for page_num, page in enumerate(reader.pages, start=1):
+            extracted = (page.extract_text() or "").strip()
+            if extracted:
+                pages_text.append(f"[Página {page_num}]\n{extracted}")
+        return "\n\n".join(pages_text).strip()
+
+    if suffix in {".txt", ".md"}:
+        return decode_text_bytes(raw_bytes).strip()
+
+    raise ValueError(f"Formato de archivo no soportado: {suffix}")
 
 
 class RAGEngine:
-    """Gestiona la carga documental, segmentación, indexación FAISS y búsqueda semántica."""
+    """Gestiona la carga documental, segmentación, indexación FAISS y búsqueda híbrida."""
 
     def __init__(
         self,
@@ -36,7 +76,11 @@ class RAGEngine:
         chunk_size: int = CHUNK_SIZE,
         chunk_overlap: int = CHUNK_OVERLAP,
     ) -> None:
-        self.client = genai.Client(api_key=api_key)
+        http_options = types.HttpOptions(
+            timeout=15000,
+            retry_options=types.HttpRetryOptions(attempts=2, initial_delay=0.5, max_delay=1.5),
+        )
+        self.client = genai.Client(api_key=api_key, http_options=http_options)
         self.kb_dir = Path(kb_dir)
         self.cache_dir = Path(cache_dir)
         self.chunk_size = chunk_size
@@ -49,7 +93,7 @@ class RAGEngine:
         self._initialize_index()
 
     def _load_documents(self) -> list[dict[str, str]]:
-        """Lee todos los archivos .md y .txt dentro de knowledge_base/."""
+        """Lee todos los archivos .md, .txt y .pdf dentro de knowledge_base/."""
         if not self.kb_dir.exists():
             return []
 
@@ -57,20 +101,24 @@ class RAGEngine:
             [
                 path
                 for path in self.kb_dir.iterdir()
-                if path.is_file() and path.suffix.lower() in {".md", ".txt"}
+                if path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS
             ],
             key=lambda p: p.name.lower(),
         )
 
         documents: list[dict[str, str]] = []
         for file_path in files:
-            text = file_path.read_text(encoding="utf-8").strip()
+            text = extract_text_from_bytes(file_path.name, file_path.read_bytes())
             if text:
                 documents.append({"source": file_path.name, "content": text})
         return documents
 
-    def _split_documents(self, documents: list[dict[str, str]]) -> list[dict[str, Any]]:
-        """Divide los documentos en fragmentos semánticos conservando el archivo fuente."""
+    def _split_documents(
+        self,
+        documents: list[dict[str, str]],
+        origin: str = "base",
+    ) -> list[dict[str, Any]]:
+        """Divide los documentos en fragmentos semánticos conservando archivo fuente y origen."""
         splitter = RecursiveCharacterTextSplitter(
             chunk_size=self.chunk_size,
             chunk_overlap=self.chunk_overlap,
@@ -87,13 +135,14 @@ class RAGEngine:
                         {
                             "source": doc["source"],
                             "chunk_id": idx,
+                            "origin": origin,
                             "content": cleaned,
                         }
                     )
         return chunks
 
     def _compute_corpus_fingerprint(self, documents: list[dict[str, str]]) -> str:
-        """Calcula un hash determinista del corpus y parámetros para validar caché en disco."""
+        """Calcula un hash determinista del corpus base para validar caché en disco."""
         hasher = hashlib.sha256()
         config_str = f"{self.chunk_size}:{self.chunk_overlap}:{PRIMARY_EMBEDDING_MODEL}"
         hasher.update(config_str.encode("utf-8"))
@@ -143,7 +192,7 @@ class RAGEngine:
         return matrix
 
     def _try_load_cached_index(self, fingerprint: str) -> bool:
-        """Carga el índice FAISS persistido en disco si el corpus no ha cambiado."""
+        """Carga el índice FAISS persistido en disco si el corpus base no ha cambiado."""
         index_path = self.cache_dir / "index.faiss"
         meta_path = self.cache_dir / "metadata.json"
 
@@ -162,6 +211,9 @@ class RAGEngine:
             if loaded_index.ntotal != len(loaded_chunks) or loaded_index.ntotal == 0:
                 return False
 
+            for chunk in loaded_chunks:
+                chunk.setdefault("origin", "base")
+
             self.index = loaded_index
             self.chunks = loaded_chunks
             self.embedding_model = metadata.get("embedding_model", PRIMARY_EMBEDDING_MODEL)
@@ -170,7 +222,7 @@ class RAGEngine:
             return False
 
     def _save_index_to_cache(self, fingerprint: str) -> None:
-        """Guarda el índice FAISS y sus metadatos en disco (tolerante a sistemas solo lectura)."""
+        """Guarda el índice FAISS base y sus metadatos en disco (tolerante a solo lectura)."""
         if self.index is None or not self.chunks:
             return
 
@@ -192,7 +244,6 @@ class RAGEngine:
                 encoding="utf-8",
             )
         except OSError:
-            # En entornos efímeros o de solo lectura se mantiene únicamente en memoria (@st.cache_resource)
             pass
 
     def _initialize_index(self) -> None:
@@ -205,7 +256,7 @@ class RAGEngine:
         if self._try_load_cached_index(fingerprint):
             return
 
-        self.chunks = self._split_documents(documents)
+        self.chunks = self._split_documents(documents, origin="base")
         if not self.chunks:
             return
 
@@ -219,35 +270,120 @@ class RAGEngine:
 
         self._save_index_to_cache(fingerprint)
 
-    def retrieve(self, query: str, top_k: int = TOP_K_DEFAULT) -> list[dict[str, Any]]:
-        """Recupera los top-k fragmentos más relevantes con metadatos de archivo fuente."""
+    def build_uploaded_doc_entry(self, filename: str, raw_bytes: bytes) -> dict[str, Any]:
+        """Procesa e indexa en memoria un archivo (.pdf/.txt/.md) subido por el estudiante."""
+        text = extract_text_from_bytes(filename, raw_bytes)
+        if not text:
+            return {
+                "name": filename,
+                "chunks": [],
+                "vectors": None,
+                "warning": (
+                    f"El archivo '{filename}' no contiene texto seleccionable "
+                    "(podría estar vacío o ser un PDF escaneado como imagen)."
+                ),
+            }
+
+        chunks = self._split_documents([{"source": filename, "content": text}], origin="user")
+        if not chunks:
+            return {
+                "name": filename,
+                "chunks": [],
+                "vectors": None,
+                "warning": f"No se pudieron extraer fragmentos útiles de '{filename}'.",
+            }
+
+        vectors = self._embed_texts(
+            [chunk["content"] for chunk in chunks],
+            task_type="RETRIEVAL_DOCUMENT",
+        )
+        return {
+            "name": filename,
+            "chunks": chunks,
+            "vectors": vectors,
+            "warning": None,
+        }
+
+    def retrieve(
+        self,
+        query: str,
+        top_k: int = TOP_K_DEFAULT,
+        extra_doc_entries: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Recupera fragmentos relevantes combinando la base UPBC y los archivos subidos."""
         cleaned_query = query.strip()
-        if not cleaned_query or self.index is None or self.index.ntotal == 0:
+        if not cleaned_query:
             return []
 
-        k = min(top_k, self.index.ntotal)
+        valid_user_entries = [
+            entry
+            for entry in (extra_doc_entries or [])
+            if entry.get("vectors") is not None and entry.get("chunks")
+        ]
+
+        has_base = self.index is not None and self.index.ntotal > 0
+        if not has_base and not valid_user_entries:
+            return []
+
         query_vector = self._embed_texts([cleaned_query], task_type="RETRIEVAL_QUERY")
-        scores, indices = self.index.search(query_vector, k)
 
-        results: list[dict[str, Any]] = []
-        for score, idx in zip(scores[0], indices[0]):
-            if idx < 0 or idx >= len(self.chunks):
-                continue
-            chunk = self.chunks[idx]
-            results.append(
-                {
-                    "source": chunk["source"],
-                    "chunk_id": chunk["chunk_id"],
-                    "score": round(float(score), 4),
-                    "content": chunk["content"],
-                }
-            )
-        return results
+        base_results: list[dict[str, Any]] = []
+        if has_base and self.index is not None:
+            k_base = min(top_k, self.index.ntotal)
+            scores, indices = self.index.search(query_vector, k_base)
+            for score, idx in zip(scores[0], indices[0]):
+                if 0 <= idx < len(self.chunks):
+                    chunk = self.chunks[idx]
+                    base_results.append(
+                        {
+                            "source": chunk["source"],
+                            "chunk_id": chunk["chunk_id"],
+                            "origin": chunk.get("origin", "base"),
+                            "score": round(float(score), 4),
+                            "content": chunk["content"],
+                        }
+                    )
+
+        if not valid_user_entries:
+            return base_results
+
+        # Índice FAISS temporal en RAM con los archivos de clase de la sesión actual
+        user_chunks: list[dict[str, Any]] = []
+        vector_blocks: list[np.ndarray] = []
+        for entry in valid_user_entries:
+            user_chunks.extend(entry["chunks"])
+            vector_blocks.append(entry["vectors"])
+
+        user_matrix = np.vstack(vector_blocks).astype(np.float32)
+        user_index = faiss.IndexFlatIP(user_matrix.shape[1])
+        user_index.add(user_matrix)
+
+        k_user = min(top_k, user_index.ntotal)
+        u_scores, u_indices = user_index.search(query_vector, k_user)
+
+        user_results: list[dict[str, Any]] = []
+        for score, idx in zip(u_scores[0], u_indices[0]):
+            if 0 <= idx < len(user_chunks):
+                chunk = user_chunks[idx]
+                user_results.append(
+                    {
+                        "source": chunk["source"],
+                        "chunk_id": chunk["chunk_id"],
+                        "origin": "user",
+                        "score": round(float(score), 4),
+                        "content": chunk["content"],
+                    }
+                )
+
+        # Combina garantizando visibilidad tanto del material de clase subido como de la base UPBC
+        combined = [*user_results[:top_k], *base_results[:2]]
+        combined.sort(key=lambda item: item["score"], reverse=True)
+        return combined
 
 
-@st.cache_resource(show_spinner="Indexando base de conocimientos UPBC en FAISS...")
+@st.cache_resource(show_spinner="Preparando motor RAG institucional en FAISS...")
 def load_rag_engine(api_key: str) -> RAGEngine:
-    """Instancia y cachea el motor RAG en Streamlit para evitar reindexar en cada mensaje."""
+    """Instancia y cachea el motor RAG base evitando reindexar en cada mensaje."""
     api_key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12]
-    _ = api_key_hash  # Garantiza invalidación limpia si cambia la clave sin exponerla en logs
+    _ = api_key_hash
     return RAGEngine(api_key=api_key)
